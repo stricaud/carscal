@@ -90,14 +90,30 @@ pub fn field_value(f: &Field) -> String {
 /// for a structural row that can't be expressed.
 pub fn field_filter_expr(f: &Field) -> Option<String> {
     let abbrev = f.abbrev();
-    if abbrev.is_empty() {
+    if abbrev.is_empty() || matches!(f.ftype(), FieldType::Bytes | FieldType::None) {
         return None;
     }
-    let expr = match f.ftype() {
-        FieldType::Uint => format!("{abbrev} == {}", f.uint()),
-        FieldType::Ipv4 | FieldType::Mac => format!("{abbrev} == {}", f.str_value()),
-        FieldType::Str | FieldType::Ipv6 => format!("{abbrev} == \"{}\"", f.str_value()),
-        FieldType::Bytes | FieldType::None => return None,
-    };
-    Some(expr)
+    Some(value_filter_expr(abbrev, f))
+}
+
+/// `name == <f's value>`, typed by `f` — with `name` free to differ from
+/// `f.abbrev()` (an alias like `ip.addr` matched via `ip.src`). A field with no
+/// comparable value yields the bare existence test `name`.
+pub fn value_filter_expr(name: &str, f: &Field) -> String {
+    match f.ftype() {
+        FieldType::Uint => format!("{name} == {}", f.uint()),
+        FieldType::Ipv4 | FieldType::Mac => format!("{name} == {}", f.str_value()),
+        FieldType::Str | FieldType::Ipv6 => format!("{name} == \"{}\"", f.str_value()),
+        FieldType::Bytes | FieldType::None => name.to_string(),
+    }
+}
+
+/// The displayed (resolved) form of a field — its label's text after the
+/// `Name: ` prefix, e.g. `IDENTITY_PROTECT (2)` for an enum — falling back to
+/// the raw value.
+pub fn field_display(f: &Field) -> String {
+    match f.label().split_once(": ") {
+        Some((_, v)) if !v.is_empty() => v.to_string(),
+        _ => field_value(f),
+    }
 }

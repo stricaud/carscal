@@ -1,10 +1,12 @@
-//! Capture statistics — Conversations, Endpoints, and Protocol Hierarchy.
+//! Capture statistics — Conversations, Endpoints, Protocol Hierarchy, and
+//! field-value Distribution.
 //!
 //! These summarize a capture the way Wireshark's Statistics menu does, and are
 //! the analytical core for "processing" (not just reading) network data. They
 //! reuse the L4 parser for flows and the dissection tree for protocols.
 
 use crate::dissect;
+use crate::filter::{self, Filter};
 use crate::l4;
 use crate::model::Capture;
 use std::collections::HashMap;
@@ -146,8 +148,123 @@ pub fn protocol_hierarchy(cap: &Capture) -> Vec<(String, u64, u64)> {
     out
 }
 
+/// At most this many fields per Distribution (Wireshark 5.0 allows four).
+pub const DIST_MAX_FIELDS: usize = 4;
+
+/// One Distribution row: a combination of values, one per field.
+pub struct DistRow {
+    /// Displayed values, one per requested field (`<missing>` if absent).
+    pub values: Vec<String>,
+    /// Display filter selecting exactly this combination.
+    pub filter: String,
+    /// Packets carrying the combination.
+    pub count: u64,
+}
+
+/// Statistics ▸ Distribution (Wireshark 5.0): how often each value — or, for
+/// several fields, each combination of values — occurs.
+pub struct Distribution {
+    pub fields: Vec<String>,
+    /// Sorted by count (descending), then by values.
+    pub rows: Vec<DistRow>,
+    /// Packets with at least one of the fields (the percentage base).
+    pub packets: u64,
+    /// Packets examined.
+    pub examined: u64,
+}
+
+/// Count value occurrences of `fields` (up to [`DIST_MAX_FIELDS`]) over the
+/// packets at `indices` (all packets if `None`) that also pass `flt`.
+///
+/// A packet counts once per distinct value combination it carries (a packet
+/// with `ip.addr` → src and dst counts for both addresses, as in Wireshark).
+/// `resolved` shows enum names / labels instead of raw values.
+pub fn distribution(
+    cap: &Capture,
+    indices: Option<&[usize]>,
+    fields: &[String],
+    flt: Option<&Filter>,
+    resolved: bool,
+) -> Distribution {
+    const MISSING: &str = "<missing>";
+    let fields: Vec<String> = fields.iter().take(DIST_MAX_FIELDS).cloned().collect();
+    let mut map: HashMap<Vec<String>, (String, u64)> = HashMap::new();
+    let (mut packets, mut examined) = (0u64, 0u64);
+    let all: Vec<usize>;
+    let idx: &[usize] = match indices {
+        Some(i) => i,
+        None => {
+            all = (0..cap.pkts.len()).collect();
+            &all
+        }
+    };
+    for &i in idx {
+        let Some(d) = dissect::dissect(&cap.pkts[i]) else { continue };
+        let root = d.root();
+        if let Some(f) = flt {
+            if !f.eval(&root) {
+                continue;
+            }
+        }
+        examined += 1;
+        // Per field: its distinct (display, filter-expr) values in this packet.
+        let mut per: Vec<Vec<(String, String)>> = Vec::with_capacity(fields.len());
+        let mut any = false;
+        for name in &fields {
+            let mut vals: Vec<(String, String)> = Vec::new();
+            for f in filter::collect_fields(&root, name) {
+                let shown = if resolved { dissect::field_display(&f) } else { dissect::field_value(&f) };
+                let v = (shown, dissect::value_filter_expr(name, &f));
+                if !vals.contains(&v) {
+                    vals.push(v);
+                }
+            }
+            if vals.is_empty() {
+                vals.push((MISSING.into(), format!("!{name}")));
+            } else {
+                any = true;
+            }
+            per.push(vals);
+        }
+        if !any {
+            continue;
+        }
+        packets += 1;
+        // Cartesian product of the per-field values (capped: a pathological
+        // packet must not explode the table).
+        let mut combos: Vec<(Vec<String>, Vec<String>)> = vec![(Vec::new(), Vec::new())];
+        for vals in &per {
+            let mut next = Vec::new();
+            for (shown, exprs) in &combos {
+                for (s, e) in vals {
+                    let mut s2 = shown.clone();
+                    s2.push(s.clone());
+                    let mut e2 = exprs.clone();
+                    e2.push(e.clone());
+                    next.push((s2, e2));
+                }
+            }
+            next.truncate(256);
+            combos = next;
+        }
+        for (shown, exprs) in combos {
+            let e = map.entry(shown).or_insert_with(|| (exprs.join(" && "), 0));
+            e.1 += 1;
+        }
+    }
+    let mut rows: Vec<DistRow> =
+        map.into_iter().map(|(values, (filter, count))| DistRow { values, filter, count }).collect();
+    rows.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.values.cmp(&b.values)));
+    Distribution { fields, rows, packets, examined }
+}
+
+/// Parse a `field[,field…]` list (also space-separated), dropping blanks.
+pub fn parse_field_list(s: &str) -> Vec<String> {
+    s.split([',', ' ']).map(str::trim).filter(|f| !f.is_empty()).map(String::from).collect()
+}
+
 /// A protocol layer's short name (abbrev prefix like "ip", or its label word).
-fn layer_name(layer: &libpcapng::Field) -> String {
+pub fn layer_name(layer: &libpcapng::Field) -> String {
     for c in layer.children() {
         if let Some((prefix, _)) = c.abbrev().split_once('.') {
             return prefix.to_string();
@@ -173,6 +290,27 @@ mod tests {
         f[t + 2..t + 4].copy_from_slice(&dp.to_be_bytes());
         f[t + 12] = 5 << 4;
         f
+    }
+
+    #[test]
+    fn distribution_counts_values_and_builds_filters() {
+        let mut cap = Capture::default();
+        cap.push(Packet::new(tcp_frame(1, 2, 5000, 80), 54, 0, 1, 0));
+        cap.push(Packet::new(tcp_frame(1, 2, 5001, 80), 54, 0, 1, 0));
+        cap.push(Packet::new(tcp_frame(3, 2, 5002, 443), 54, 0, 1, 0));
+        let d = distribution(&cap, None, &parse_field_list("tcp.dstport"), None, false);
+        assert_eq!(d.packets, 3);
+        assert_eq!(d.rows.len(), 2);
+        assert_eq!(d.rows[0].values, vec!["80"]);
+        assert_eq!(d.rows[0].count, 2);
+        assert_eq!(d.rows[0].filter, "tcp.dstport == 80");
+
+        // Two fields: one row per combination.
+        let d = distribution(&cap, None, &parse_field_list("ip.src,tcp.dstport"), None, false);
+        assert_eq!(d.rows.len(), 2);
+        assert_eq!(d.rows[0].values, vec!["10.0.0.1", "80"]);
+        assert_eq!(d.rows[0].filter, "ip.src == 10.0.0.1 && tcp.dstport == 80");
+        assert!(Filter::compile(&d.rows[0].filter).is_ok());
     }
 
     #[test]

@@ -7,6 +7,7 @@
 mod colorrules;
 mod decode;
 mod dissect;
+mod export;
 mod filter;
 mod find;
 mod l4;
@@ -31,6 +32,10 @@ USAGE:
     carscal <capture.pcapng>              open a capture in the TUI
     carscal --dump <capture> [filter]     headless: dissect to stdout and exit
     carscal --summary <capture> [filter]  headless: one line per packet (like tshark)
+    carscal --json <capture> [filter]     headless: tshark-style JSON (-T json)
+    carscal --json-compact <capture> [filter]
+                                          same, without indentation/whitespace
+    carscal --csv <capture> [filter]      headless: packet-list columns as UTF-8 CSV
     carscal --list-protocols              list every loaded dissector: built-in
                                           C decoders + each .posa and its file
     carscal --check-decoders              load ~/.carscal/decoders/*.posa (+rules),
@@ -41,6 +46,9 @@ USAGE:
                                           conversation (Follow Stream)
     carscal --find <capture> <query>      list packets matching text or hex:DE AD..
     carscal --stats <what> <capture>      conv | endpoints | proto  (Statistics)
+    carscal --stats distribution,<field>[,<field>…] <capture> [filter]
+                                          count value occurrences of up to four
+                                          fields (Statistics ▸ Distribution)
     carscal --export-objects <http|smb> <capture> [outdir]
                                           carve transferred files (Export Objects)
     carscal --interfaces                  list capture interfaces
@@ -197,8 +205,11 @@ fn run(args: &[String]) -> i32 {
         Some("--colors") => cmd_colors(&args[1..]),
         Some("--follow") => cmd_follow(&args[1..]),
         Some("--find") => cmd_find(&args[1..]),
-        Some("--dump") => cmd_dump(&args[1..], true),
-        Some("--summary") => cmd_dump(&args[1..], false),
+        Some("--dump") => cmd_dump(&args[1..], Out::Tree),
+        Some("--summary") => cmd_dump(&args[1..], Out::Summary),
+        Some("--json") => cmd_dump(&args[1..], Out::Json { compact: false }),
+        Some("--json-compact") => cmd_dump(&args[1..], Out::Json { compact: true }),
+        Some("--csv") => cmd_dump(&args[1..], Out::Csv),
         Some(flag) if flag.starts_with('-') => {
             eprintln!("carscal: unknown option '{flag}'\n");
             print!("{USAGE}");
@@ -391,10 +402,13 @@ fn cmd_stats(args: &[String]) -> i32 {
     let (what, path) = match (args.first(), args.get(1)) {
         (Some(w), Some(p)) => (w.as_str(), p),
         _ => {
-            eprintln!("carscal: --stats needs <conv|endpoints|proto> <capture>");
+            eprintln!("carscal: --stats needs <conv|endpoints|proto|distribution,<fields>> <capture>");
             return 2;
         }
     };
+    if let Some(fields) = what.strip_prefix("distribution").or_else(|| what.strip_prefix("dist")) {
+        return cmd_distribution(fields.trim_start_matches(','), path, args.get(2).map(String::as_str));
+    }
     let cap = match source::load(path) {
         Ok(c) => c,
         Err(e) => {
@@ -425,9 +439,67 @@ fn cmd_stats(args: &[String]) -> i32 {
             }
         }
         other => {
-            eprintln!("carscal: unknown stats view '{other}' (want conv|endpoints|proto)");
+            eprintln!("carscal: unknown stats view '{other}' (want conv|endpoints|proto|distribution,<fields>)");
             return 2;
         }
+    }
+    0
+}
+
+/// `--stats distribution,<f1>[,<f2>…] <capture> [filter]` — Wireshark 5.0's
+/// Statistics ▸ Distribution (`tshark -z distribution,…`): occurrences of each
+/// value (combination), with the display filter that selects it.
+fn cmd_distribution(fields: &str, path: &str, expr: Option<&str>) -> i32 {
+    let fields = stats::parse_field_list(fields);
+    if fields.is_empty() {
+        eprintln!("carscal: distribution needs at least one field, e.g. distribution,ip.src,tcp.dstport");
+        return 2;
+    }
+    if fields.len() > stats::DIST_MAX_FIELDS {
+        eprintln!("carscal: distribution takes at most {} fields", stats::DIST_MAX_FIELDS);
+        return 2;
+    }
+    let flt = match expr.map(Filter::compile).transpose() {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("carscal: bad filter: {e}");
+            return 2;
+        }
+    };
+    let cap = match source::load(path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("carscal: {e}");
+            return 1;
+        }
+    };
+    let d = stats::distribution(&cap, None, &fields, flt.as_ref(), false);
+    println!(
+        "Distribution of {} — {} of {} packets carry {}",
+        fields.join(", "),
+        d.packets,
+        d.examined,
+        if fields.len() == 1 { "it" } else { "at least one" }
+    );
+    let mut widths: Vec<usize> = fields.iter().map(|f| f.chars().count()).collect();
+    for r in &d.rows {
+        for (w, v) in widths.iter_mut().zip(&r.values) {
+            *w = (*w).max(v.chars().count()).min(40);
+        }
+    }
+    let mut hdr = format!("{:>8} {:>8}  ", "Count", "Percent");
+    for (f, w) in fields.iter().zip(&widths) {
+        hdr.push_str(&format!("{f:<w$}  "));
+    }
+    println!("{}Filter", hdr);
+    for r in &d.rows {
+        let pct = if d.packets > 0 { r.count as f64 * 100.0 / d.packets as f64 } else { 0.0 };
+        let mut line = format!("{:>8} {:>7.2}%  ", r.count, pct);
+        for (v, w) in r.values.iter().zip(&widths) {
+            let v: String = v.chars().take(*w).collect();
+            line.push_str(&format!("{v:<w$}  "));
+        }
+        println!("{line}{}", r.filter);
     }
     0
 }
@@ -655,11 +727,20 @@ fn render_bytes(b: &[u8]) -> String {
         .collect()
 }
 
-fn cmd_dump(args: &[String], tree: bool) -> i32 {
+/// Headless output formats sharing `cmd_dump`'s capture + filter handling.
+#[derive(Clone, Copy)]
+enum Out {
+    Tree,
+    Summary,
+    Json { compact: bool },
+    Csv,
+}
+
+fn cmd_dump(args: &[String], out: Out) -> i32 {
     let path = match args.first() {
         Some(p) => p,
         None => {
-            eprintln!("carscal: --dump/--summary needs a capture file");
+            eprintln!("carscal: --dump/--summary/--json/--csv needs a capture file");
             return 2;
         }
     };
@@ -679,12 +760,76 @@ fn cmd_dump(args: &[String], tree: bool) -> i32 {
         }
     };
 
-    if tree {
-        print_dump(cap, Some(flt));
-    } else {
-        print_summary(cap, Some(flt));
+    match out {
+        Out::Tree => print_dump(cap, Some(flt)),
+        Out::Summary => print_summary(cap, Some(flt)),
+        Out::Json { compact } => {
+            if let Err(e) = print_json(cap, &flt, compact) {
+                if e.kind() != std::io::ErrorKind::BrokenPipe {
+                    eprintln!("carscal: {e}");
+                    return 1;
+                }
+            }
+        }
+        Out::Csv => {
+            if let Err(e) = print_csv(cap, &flt) {
+                if e.kind() != std::io::ErrorKind::BrokenPipe {
+                    eprintln!("carscal: {e}");
+                    return 1;
+                }
+            }
+        }
     }
     0
+}
+
+/// `--json` / `--json-compact`: matching packets as a tshark-style JSON array.
+fn print_json(cap: Capture, flt: &Filter, compact: bool) -> std::io::Result<()> {
+    let stdout = std::io::stdout();
+    let mut w = export::JsonWriter::new(std::io::BufWriter::new(stdout.lock()), compact)?;
+    let mut prev: Option<u64> = None;
+    for pkt in &cap.pkts {
+        let Some(d) = dissect::dissect(pkt) else { continue };
+        if !flt.eval(&d.root()) {
+            continue;
+        }
+        w.packet(pkt, &d, cap.first_ts_us, prev.unwrap_or(pkt.ts_us))?;
+        prev = Some(pkt.ts_us);
+    }
+    w.finish()
+}
+
+/// `--csv`: the packet-list columns of matching packets, UTF-8, all quoted.
+fn print_csv(mut cap: Capture, flt: &Filter) -> std::io::Result<()> {
+    use std::io::Write;
+    let stdout = std::io::stdout();
+    let mut w = std::io::BufWriter::new(stdout.lock());
+    writeln!(w, "{}", export::csv_record(&export::CSV_HEADER))?;
+    let first = cap.first_ts_us;
+    let mut prev: Option<u64> = None;
+    for pkt in &mut cap.pkts {
+        if !flt.is_match_all() {
+            match dissect::dissect(pkt) {
+                Some(d) if flt.eval(&d.root()) => {}
+                _ => continue,
+            }
+        }
+        let s = dissect::summarize(pkt);
+        let secs = |us: i128| format!("{:.6}", us as f64 / 1e6);
+        let rec = [
+            pkt.number.to_string(),
+            secs(pkt.ts_us as i128 - first as i128),
+            secs(pkt.ts_us as i128 - prev.unwrap_or(pkt.ts_us) as i128),
+            s.src,
+            s.dst,
+            s.proto,
+            pkt.origlen.to_string(),
+            s.info,
+        ];
+        prev = Some(pkt.ts_us);
+        writeln!(w, "{}", export::csv_record(&rec))?;
+    }
+    w.flush()
 }
 
 /// Print one summary line per (matching) packet.

@@ -7,10 +7,12 @@
 //!     operators:        `==` `eq`  `!=` `ne`  `>` `gt`  `<` `lt`  `>=` `ge`
 //!                       `<=` `le`  `contains`  `matches` (substring)
 //!   - boolean logic:    `&&` `and`   `||` `or`   `!` `not`   `( )`
-//!   - value forms:      decimal / `0xHEX`, `"quoted"`, `1.2.3.4[/cidr]`,
+//!                       (word operators/keywords are case-insensitive)
+//!   - value forms:      decimal / `0xHEX`, `"quoted"` or `“curly”`, `1.2.3.4[/cidr]`,
 //!                       `aa:bb:cc:dd:ee:ff`
 //!   - field aliases:    `ip.addr`→{`ip.src`,`ip.dst`}, `tcp.port`→{srcport,dstport},
-//!                       `udp.port`, `eth.addr`, `ipv6.addr` (Wireshark "any" match)
+//!                       `udp.port`, `eth.addr`, `ipv6.addr` (Wireshark "any" match),
+//!                       `ike[.x]`/`isakmp[.x]`→{`ISAKMP[.x]`,`IKEv2[.x]`}
 
 use libpcapng::{Field, FieldType};
 
@@ -183,15 +185,15 @@ impl<'a> Lexer<'a> {
             }
             b'"' => {
                 self.i += 1;
-                let start = self.i;
-                while self.i < self.b.len() && self.b[self.i] != b'"' {
-                    self.i += 1;
-                }
-                let s = String::from_utf8_lossy(&self.b[start..self.i]).into_owned();
-                if self.i < self.b.len() {
-                    self.i += 1; // closing quote
-                }
-                self.cur = Token { kind: Tok::Str, s };
+                self.cur = Token { kind: Tok::Str, s: self.quoted(&[b"\""]) };
+                return;
+            }
+            // Curly (smart) double quotes, as pasted from documents/chat
+            // (Wireshark 5.0): U+201C opens; either U+201D or U+201C closes, and
+            // a straight `"` closes too so mixed pairs still work.
+            _ if self.b[self.i..].starts_with(LDQUO) || self.b[self.i..].starts_with(RDQUO) => {
+                self.i += LDQUO.len();
+                self.cur = Token { kind: Tok::Str, s: self.quoted(&[b"\"", RDQUO, LDQUO]) };
                 return;
             }
             _ => {}
@@ -202,10 +204,11 @@ impl<'a> Lexer<'a> {
                 self.i += 1;
             }
             let s = String::from_utf8_lossy(&self.b[start..self.i]).into_owned();
-            let kind = match s.as_str() {
-                "and" | "AND" => Tok::And,
-                "or" | "OR" => Tok::Or,
-                "not" | "NOT" => Tok::Not,
+            // Keywords are case-insensitive (`and`, `AND`, `And`, …) as in Wireshark.
+            let kind = match s.to_ascii_lowercase().as_str() {
+                "and" => Tok::And,
+                "or" => Tok::Or,
+                "not" => Tok::Not,
                 _ => Tok::Word,
             };
             self.cur = Token { kind, s };
@@ -215,10 +218,30 @@ impl<'a> Lexer<'a> {
         self.i += 1;
         self.advance();
     }
+
+    /// Consume a quoted string body (the opening quote already consumed) up to
+    /// the first of `closers`, which is consumed too. An unterminated string
+    /// runs to the end of the input.
+    fn quoted(&mut self, closers: &[&[u8]]) -> String {
+        let start = self.i;
+        while self.i < self.b.len() {
+            if let Some(c) = closers.iter().find(|c| self.b[self.i..].starts_with(c)) {
+                let s = String::from_utf8_lossy(&self.b[start..self.i]).into_owned();
+                self.i += c.len();
+                return s;
+            }
+            self.i += 1;
+        }
+        String::from_utf8_lossy(&self.b[start..]).into_owned()
+    }
 }
 
+/// `“` and `”` in UTF-8.
+const LDQUO: &[u8] = "\u{201C}".as_bytes();
+const RDQUO: &[u8] = "\u{201D}".as_bytes();
+
 fn word_op(s: &str) -> Option<Op> {
-    Some(match s {
+    Some(match s.to_ascii_lowercase().as_str() {
         "eq" => Op::Eq,
         "ne" => Op::Ne,
         "gt" => Op::Gt,
@@ -307,15 +330,46 @@ fn parse_primary(lx: &mut Lexer) -> Result<Node, String> {
 
 // ── aliases ──────────────────────────────────────────────────────────────────
 
-fn aliases(field: &str) -> Vec<&'static str> {
+fn aliases(field: &str) -> Vec<String> {
+    let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect();
     match field {
-        "ip.addr" => vec!["ip.src", "ip.dst"],
-        "ipv6.addr" => vec!["ipv6.src", "ipv6.dst"],
-        "tcp.port" => vec!["tcp.srcport", "tcp.dstport"],
-        "udp.port" => vec!["udp.srcport", "udp.dstport"],
-        "eth.addr" => vec!["eth.src", "eth.dst"],
-        _ => vec![],
+        "ip.addr" => v(&["ip.src", "ip.dst"]),
+        "ipv6.addr" => v(&["ipv6.src", "ipv6.dst"]),
+        "tcp.port" => v(&["tcp.srcport", "tcp.dstport"]),
+        "udp.port" => v(&["udp.srcport", "udp.dstport"]),
+        "eth.addr" => v(&["eth.src", "eth.dst"]),
+        _ => ike_alias(field).unwrap_or_default(),
     }
+}
+
+/// Wireshark 5.0: `ike` is the preferred name for IKEv1 *and* IKEv2, with
+/// `isakmp` an alias of it. The bundled `.posa` decoders name their fields
+/// after the Object (`ISAKMP.*`, `IKEv2.*`), so `ike[.x]` / `isakmp[.x]`
+/// expand to every spelling.
+fn ike_alias(field: &str) -> Option<Vec<String>> {
+    const NAMES: [&str; 4] = ["ISAKMP", "IKEv2", "isakmp", "ikev2"];
+    let (head, rest) = match field.split_once('.') {
+        Some((h, r)) => (h, Some(r)),
+        None => (field, None),
+    };
+    if head != "ike" && head != "isakmp" {
+        return None;
+    }
+    Some(
+        NAMES
+            .iter()
+            .map(|n| match rest {
+                Some(r) => format!("{n}.{r}"),
+                None => n.to_string(),
+            })
+            .collect(),
+    )
+}
+
+/// Every field in `root` named `field`, alias-expanded exactly as the filter
+/// engine sees it (so `ip.addr` yields both `ip.src` and `ip.dst`).
+pub fn collect_fields<'a>(root: &Field<'a>, field: &str) -> Vec<Field<'a>> {
+    collect(root, field)
 }
 
 /// Collect all fields matching `field`, alias-expanded.
@@ -325,7 +379,7 @@ fn collect<'a>(root: &Field<'a>, field: &str) -> Vec<Field<'a>> {
         root.collect(field)
     } else {
         let mut out = Vec::new();
-        for a in al {
+        for a in &al {
             out.extend(root.collect(a));
         }
         out
@@ -482,6 +536,34 @@ mod tests {
         ] {
             assert!(Filter::compile(e).is_ok(), "should compile: {e}");
         }
+    }
+
+    #[test]
+    fn keywords_case_insensitive() {
+        for e in ["tcp And udp", "tcp OR udp", "Not tcp", "tcp.port EQ 80", "dns.qry.name Contains \"x\""] {
+            assert!(Filter::compile(e).is_ok(), "should compile: {e}");
+        }
+    }
+
+    #[test]
+    fn curly_quotes() {
+        let mut lx = Lexer::new("http.host == \u{201C}example.com\u{201D} and tcp");
+        lx.advance();
+        lx.advance();
+        lx.advance();
+        assert_eq!(lx.cur.kind, Tok::Str);
+        assert_eq!(lx.cur.s, "example.com");
+        lx.advance();
+        assert_eq!(lx.cur.kind, Tok::And);
+    }
+
+    #[test]
+    fn ike_alias() {
+        assert_eq!(aliases("ike"), vec!["ISAKMP", "IKEv2", "isakmp", "ikev2"]);
+        assert_eq!(aliases("isakmp"), aliases("ike"));
+        assert_eq!(aliases("ike.exchange_type")[1], "IKEv2.exchange_type");
+        assert!(aliases("ikev2").is_empty());
+        assert!(aliases("ikes").is_empty());
     }
 
     #[test]

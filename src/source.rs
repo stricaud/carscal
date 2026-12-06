@@ -32,7 +32,7 @@ pub fn load(path: &str) -> Result<Capture, String> {
 fn load_pcapng(path: &str, cap: &mut Capture) -> Result<(), String> {
     let path = Path::new(path).to_path_buf();
     libpcapng::read_packets(&path, |pkt| {
-        let mut p = Packet::new(pkt.data.to_vec(), pkt.origlen, pkt.timestamp_us, pkt.linktype, 0);
+        let mut p = Packet::new(pkt.data.to_vec(), pkt.origlen, pkt.timestamp_ns / 1_000, pkt.linktype, 0);
         p.custom_pen = pkt.custom_pen;
         cap.push(p);
         true

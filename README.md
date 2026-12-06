@@ -90,6 +90,7 @@ Run `carscal` with a file (`carscal capture.pcapng`) or an interface
 | `Tab` | Cycle focus: filter → packet table → detail tree → bytes |
 | `↑ ↓ PgUp PgDn Home End` | Navigate the focused pane |
 | `m` | Mark / unmark the selected packet |
+| `%` | (detail tree) Distribution of the selected field's values |
 | `C` | Toggle packet-list coloring |
 | `F9` / `F10` | Open the menu bar |
 | `q` / `^Q` | Quit (with confirmation) |
@@ -98,8 +99,13 @@ The lower area splits into the **detail tree** (left) and a **hex byte pane**
 (right); selecting a field in the tree highlights its bytes, and moving the byte
 cursor selects the matching field.
 
+The packet list has a **Delta** column (time since the previous *displayed*
+packet), as in Wireshark 5.0's default profile.
+
 **Statistics** (interactive): IO Graph (multi-series, per-graph filters, colours,
-styles, Y-axis modes, log-Y), Conversations (Hosts ▸ Conversations tree + packet
+styles, Y-axis modes, log-Y, and per-series smoothing — simple or exponentially
+weighted moving average, `m`), Distribution (value counts of up to four fields
+with bars; Enter filters on a row, Space marks several to OR together), Conversations (Hosts ▸ Conversations tree + packet
 table), Endpoints, Entity Explorer, Protocol Hierarchy. **Analyze**: Apply as
 Filter/Column, Conversation Filter, Follow TCP/UDP Stream, Decode As, Decoders.
 **File**: Export HTTP / SMB Objects (carve transferred files).
@@ -110,6 +116,11 @@ Filter/Column, Conversation Filter, Follow TCP/UDP Stream, Decode As, Decoders.
 carscal --summary capture.pcapng "tcp.port == 443"   # one line per packet
 carscal --dump    capture.pcapng "dns"               # full field tree
 carscal --stats   conv capture.pcapng                # conv | endpoints | proto
+carscal --stats   distribution,ip.src,tcp.dstport capture.pcapng "tcp"
+                                                     # value counts + per-row filter
+carscal --json    capture.pcapng "dns"               # tshark-style -T json
+carscal --json-compact capture.pcapng                # same, no whitespace
+carscal --csv     capture.pcapng                     # packet list as UTF-8 CSV
 carscal --export-objects http capture.pcapng ./out   # carve files (Export Objects)
 carscal --find    capture.pcapng "hex:DE AD BE EF"   # find by text or bytes
 carscal --list-protocols                             # every dissector: built-in + each .posa and its file
@@ -145,9 +156,13 @@ eth.src == aa:bb:cc:dd:ee:ff
 ```
 
 Operators: `== eq`, `!= ne`, `> gt`, `< lt`, `>= ge`, `<= le`, `contains`,
-`matches` (substring), `&& and`, `|| or`, `! not`, parentheses. A bare field
+`matches` (substring), `&& and`, `|| or`, `! not`, parentheses. Word operators
+and keywords are case-insensitive (`AND`, `Or`, `EQ`), and string literals may
+use curly quotes (`“example.com”`) as well as straight ones. A bare field
 name is an existence test (`tcp`, `dns`). Aliases match either direction:
-`ip.addr`, `ipv6.addr`, `tcp.port`, `udp.port`, `eth.addr`.
+`ip.addr`, `ipv6.addr`, `tcp.port`, `udp.port`, `eth.addr`. `ike` (Wireshark 5.0's
+name, with `isakmp` as its alias) matches both IKEv1 and IKEv2, e.g.
+`ike.exchange_type == 34`.
 
 ## Protocols & decoders
 
