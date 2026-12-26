@@ -104,11 +104,29 @@ packet), as in Wireshark 5.0's default profile.
 
 **Statistics** (interactive): IO Graph (multi-series, per-graph filters, colours,
 styles, Y-axis modes, log-Y, and per-series smoothing — simple or exponentially
-weighted moving average, `m`), Distribution (value counts of up to four fields
-with bars; Enter filters on a row, Space marks several to OR together), Conversations (Hosts ▸ Conversations tree + packet
+weighted moving average, `m`), Distribution (see below), Conversations (Hosts ▸ Conversations tree + packet
 table), Endpoints, Entity Explorer, Protocol Hierarchy. **Analyze**: Apply as
 Filter/Column, Conversation Filter, Follow TCP/UDP Stream, Decode As, Decoders.
 **File**: Export HTTP / SMB Objects (carve transferred files).
+
+**Distribution** (Statistics ▸ Distribution…, or `%` on a field in the detail
+tree) is Wireshark 5.0's dialog: how often each value of a field — or each
+combination, for up to four fields — occurs in the displayed packets, with a
+bar per row and a footer giving the distinct values, the observations and the
+normalized Shannon entropy.
+
+| Key | Action |
+|-----|--------|
+| `f` | Edit the field list |
+| `d` | Set a display filter local to the dialog |
+| `r` | Resolve values (enum names) / raw values |
+| `c` | Show a pie chart of the top values |
+| `s` | Cycle the sort: count ▼ / count ▲ / value ▲ / value ▼ |
+| `Space` | Mark a row (several are OR'ed together) |
+| `Enter` | Apply the marked rows, or the current one, as the display filter |
+| `g` | Show the marked rows, or the current one, in the IO Graph |
+| `y` | Copy the table to the clipboard (tab-separated) |
+| `w` | Save the table as CSV |
 
 ## Headless (no terminal needed)
 

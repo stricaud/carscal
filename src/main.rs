@@ -493,13 +493,17 @@ fn cmd_distribution(fields: &str, path: &str, expr: Option<&str>) -> i32 {
     }
     println!("{}Filter", hdr);
     for r in &d.rows {
-        let pct = if d.packets > 0 { r.count as f64 * 100.0 / d.packets as f64 } else { 0.0 };
+        let pct = d.percent(r);
         let mut line = format!("{:>8} {:>7.2}%  ", r.count, pct);
         for (v, w) in r.values.iter().zip(&widths) {
             let v: String = v.chars().take(*w).collect();
             line.push_str(&format!("{v:<w$}  "));
         }
         println!("{line}{}", r.filter);
+    }
+    println!("{}", d.summary());
+    if d.overlaps() {
+        println!("A packet can contain a field more than once, so the percentages (of packets) add up to more than 100 %.");
     }
     0
 }

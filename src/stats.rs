@@ -258,6 +258,138 @@ pub fn distribution(
     Distribution { fields, rows, packets, examined }
 }
 
+/// Row order of a [`Distribution`] (Wireshark sorts by clicking a column).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum DistSort {
+    CountDesc,
+    CountAsc,
+    ValueAsc,
+    ValueDesc,
+}
+
+impl DistSort {
+    pub fn next(self) -> DistSort {
+        match self {
+            DistSort::CountDesc => DistSort::CountAsc,
+            DistSort::CountAsc => DistSort::ValueAsc,
+            DistSort::ValueAsc => DistSort::ValueDesc,
+            DistSort::ValueDesc => DistSort::CountDesc,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            DistSort::CountDesc => "Count \u{25bc}",
+            DistSort::CountAsc => "Count \u{25b2}",
+            DistSort::ValueAsc => "Value \u{25b2}",
+            DistSort::ValueDesc => "Value \u{25bc}",
+        }
+    }
+}
+
+/// Order two value lists column by column, numbers numerically ("80" < "443").
+fn cmp_values(a: &[String], b: &[String]) -> std::cmp::Ordering {
+    for (x, y) in a.iter().zip(b) {
+        let o = match (x.parse::<f64>(), y.parse::<f64>()) {
+            (Ok(p), Ok(q)) => p.total_cmp(&q),
+            _ => x.cmp(y),
+        };
+        if o.is_ne() {
+            return o;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+impl Distribution {
+    /// Value observations: the sum of every row's count. Exceeds [`packets`]
+    /// when packets carry a field more than once.
+    ///
+    /// [`packets`]: Distribution::packets
+    pub fn observations(&self) -> u64 {
+        self.rows.iter().map(|r| r.count).sum()
+    }
+
+    /// Normalized Shannon entropy of the observations, in `0.0..=1.0`: 0 when
+    /// one value takes everything, 1 when all values are equally frequent.
+    pub fn entropy(&self) -> f64 {
+        let n = self.rows.len();
+        let total = self.observations() as f64;
+        if n < 2 || total <= 0.0 {
+            return 0.0;
+        }
+        let h: f64 = self
+            .rows
+            .iter()
+            .filter(|r| r.count > 0)
+            .map(|r| {
+                let p = r.count as f64 / total;
+                -p * p.ln()
+            })
+            .sum();
+        h / (n as f64).ln()
+    }
+
+    /// A row's share of the packets carrying the field(s), in percent.
+    pub fn percent(&self, row: &DistRow) -> f64 {
+        if self.packets == 0 {
+            0.0
+        } else {
+            row.count as f64 * 100.0 / self.packets as f64
+        }
+    }
+
+    /// Whether the percentages add up to more than 100 % (a packet carried
+    /// more than one value).
+    pub fn overlaps(&self) -> bool {
+        self.observations() > self.packets
+    }
+
+    /// Re-order the rows; ties fall back to the values, ascending.
+    pub fn sort(&mut self, by: DistSort) {
+        self.rows.sort_by(|a, b| match by {
+            DistSort::CountDesc => b.count.cmp(&a.count).then_with(|| cmp_values(&a.values, &b.values)),
+            DistSort::CountAsc => a.count.cmp(&b.count).then_with(|| cmp_values(&a.values, &b.values)),
+            DistSort::ValueAsc => cmp_values(&a.values, &b.values),
+            DistSort::ValueDesc => cmp_values(&b.values, &a.values),
+        });
+    }
+
+    /// The dialog's footer: distinct values, packets, observations, entropy.
+    pub fn summary(&self) -> String {
+        let n = self.rows.len();
+        format!(
+            "{n} distinct {} \u{b7} {} packets containing {}{} \u{b7} {} observations \u{b7} Entropy {:.3} (normalized Shannon)",
+            match (self.fields.len() > 1, n == 1) {
+                (false, true) => "value",
+                (false, false) => "values",
+                (true, true) => "combination",
+                (true, false) => "combinations",
+            },
+            self.packets,
+            if self.fields.len() > 1 { "any of " } else { "" },
+            self.fields.join(", "),
+            self.observations(),
+            self.entropy(),
+        )
+    }
+
+    /// The table as records — a header, then one record per row: the values,
+    /// `Count`, `Percent` and the display filter selecting the row.
+    pub fn records(&self) -> Vec<Vec<String>> {
+        let mut head = self.fields.clone();
+        head.extend(["Count", "Percent", "Filter"].map(String::from));
+        let mut out = vec![head];
+        for r in &self.rows {
+            let mut rec = r.values.clone();
+            rec.push(r.count.to_string());
+            rec.push(format!("{:.2}", self.percent(r)));
+            rec.push(r.filter.clone());
+            out.push(rec);
+        }
+        out
+    }
+}
+
 /// Parse a `field[,field…]` list (also space-separated), dropping blanks.
 pub fn parse_field_list(s: &str) -> Vec<String> {
     s.split([',', ' ']).map(str::trim).filter(|f| !f.is_empty()).map(String::from).collect()
@@ -311,6 +443,57 @@ mod tests {
         assert_eq!(d.rows[0].values, vec!["10.0.0.1", "80"]);
         assert_eq!(d.rows[0].filter, "ip.src == 10.0.0.1 && tcp.dstport == 80");
         assert!(Filter::compile(&d.rows[0].filter).is_ok());
+    }
+
+    fn dist_of(counts: &[u64], packets: u64) -> Distribution {
+        Distribution {
+            fields: vec!["f".into()],
+            rows: counts
+                .iter()
+                .enumerate()
+                .map(|(i, &count)| DistRow { values: vec![i.to_string()], filter: format!("f == {i}"), count })
+                .collect(),
+            packets,
+            examined: packets,
+        }
+    }
+
+    #[test]
+    fn distribution_summary_matches_wireshark() {
+        // The counts of the Wireshark 5.0 dialog in SANS ISC diary 33654.
+        let d = dist_of(&[175, 155, 97, 55, 55, 44, 35, 31, 22, 3], 606);
+        assert_eq!(d.observations(), 672);
+        assert!(d.overlaps());
+        assert_eq!(format!("{:.1}", d.percent(&d.rows[0])), "28.9");
+        assert_eq!(
+            d.summary(),
+            "10 distinct values \u{b7} 606 packets containing f \u{b7} 672 observations \u{b7} Entropy 0.863 (normalized Shannon)"
+        );
+        // Degenerate shapes: one value, and a uniform spread.
+        assert_eq!(dist_of(&[9], 9).entropy(), 0.0);
+        assert!((dist_of(&[4, 4, 4, 4], 16).entropy() - 1.0).abs() < 1e-12);
+        assert_eq!(dist_of(&[], 0).entropy(), 0.0);
+    }
+
+    #[test]
+    fn distribution_sorts_and_exports() {
+        let mut d = dist_of(&[5, 9, 5], 19);
+        d.rows[0].values = vec!["443".into()];
+        d.rows[1].values = vec!["80".into()];
+        d.rows[2].values = vec!["8080".into()];
+        let order = |d: &Distribution| d.rows.iter().map(|r| r.values[0].clone()).collect::<Vec<_>>();
+        d.sort(DistSort::CountDesc);
+        assert_eq!(order(&d), ["80", "443", "8080"]);
+        d.sort(DistSort::CountAsc);
+        assert_eq!(order(&d), ["443", "8080", "80"]);
+        d.sort(DistSort::ValueAsc); // numeric, not lexical
+        assert_eq!(order(&d), ["80", "443", "8080"]);
+        d.sort(DistSort::ValueDesc);
+        assert_eq!(order(&d), ["8080", "443", "80"]);
+        let recs = d.records();
+        assert_eq!(recs[0], ["f", "Count", "Percent", "Filter"]);
+        assert_eq!(recs[1], ["8080", "5", "26.32", "f == 2"]);
+        assert_eq!(recs.len(), 4);
     }
 
     #[test]

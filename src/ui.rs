@@ -699,7 +699,7 @@ pub fn run(cap: Capture) -> Result<(), String> {
                             set_widths(&table, &base_w, state.borrow().extra_columns.len());
                         }
                     }
-                    act::IOGRAPH => run_io_graph(&ctx, &app, &state),
+                    act::IOGRAPH => run_io_graph(&ctx, &app, &state, &[]),
                     act::STATS_DIST => {
                         // Seed with the selected detail field, as Wireshark's
                         // packet-details context menu does.
@@ -879,7 +879,7 @@ pub fn run(cap: Capture) -> Result<(), String> {
                 continue;
             }
             KEY_IOGRAPH if focus != Focus::Filter && focus != Focus::Find && focus != Focus::DecodeAs => {
-                run_io_graph(&ctx, &app, &state);
+                run_io_graph(&ctx, &app, &state, &[]);
                 continue;
             }
             KEY_COLORIZE if focus != Focus::Filter => {
@@ -1621,7 +1621,14 @@ fn iog_bins(cap: &Capture, ser: &[IogSeries], t0: u64, span_us: u64, interval: f
 /// Statistics ▸ IO Graph: a Wireshark-style modal — up to 8 series, each with
 /// its own display filter, colour, style and Y-axis mode; interval cycling and
 /// a log Y axis. Keys are shown along the bottom. Blocks until Esc / Enter / q.
-fn run_io_graph(ctx: &Gtcaca, app: &gtcaca::Application, state: &Rc<RefCell<AppState>>) {
+/// `preset` — `(name, display filter)` pairs — replaces the default series
+/// (Distribution ▸ Show in I/O Graph).
+fn run_io_graph(
+    ctx: &Gtcaca,
+    app: &gtcaca::Application,
+    state: &Rc<RefCell<AppState>>,
+    preset: &[(String, String)],
+) {
     // Time span of the capture.
     let (t0, span_us, empty) = {
         let st = state.borrow();
@@ -1664,7 +1671,7 @@ fn run_io_graph(ctx: &Gtcaca, app: &gtcaca::Application, state: &Rc<RefCell<AppS
         yfield: String::new(),
         smooth: Smooth::None,
     }];
-    {
+    if preset.is_empty() {
         let st = state.borrow();
         if !st.filter_text.is_empty() {
             if let Ok(f) = Filter::compile(&st.filter_text) {
@@ -1680,6 +1687,26 @@ fn run_io_graph(ctx: &Gtcaca, app: &gtcaca::Application, state: &Rc<RefCell<AppS
                     smooth: Smooth::None,
                 });
             }
+        }
+    } else {
+        ser.clear();
+        for (name, expr) in preset.iter().take(IOG_PALETTE.len()) {
+            let Ok(f) = Filter::compile(expr) else { continue };
+            ser.push(IogSeries {
+                enabled: true,
+                name: name.clone(),
+                filter_text: expr.clone(),
+                filter: Some(f),
+                color: IOG_PALETTE[ser.len() % IOG_PALETTE.len()],
+                style: gtcaca::linechart::LINE,
+                yunit: YUnit::Packets,
+                yfield: String::new(),
+                smooth: Smooth::None,
+            });
+        }
+        if ser.is_empty() {
+            message("IO Graph", "None of the selected values makes a valid display filter.");
+            return;
         }
     }
 
@@ -2423,18 +2450,60 @@ fn dist_apply(ctx: &Gtcaca, app: &gtcaca::Application, state: &Rc<RefCell<AppSta
     }
 }
 
+/// AND display-filter expressions together, skipping blank ones.
+fn and_filters(parts: &[&str]) -> String {
+    let parts: Vec<&str> = parts.iter().map(|p| p.trim()).filter(|p| !p.is_empty()).collect();
+    match parts.len() {
+        1 => parts[0].to_string(),
+        _ => parts.iter().map(|p| format!("({p})")).collect::<Vec<_>>().join(" && "),
+    }
+}
+
+/// Put `text` on the system clipboard through the platform's clipboard tool.
+fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let tools: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
+        &[("pbcopy", &[])]
+    } else if cfg!(windows) {
+        &[("clip", &[])]
+    } else {
+        &[("wl-copy", &[]), ("xclip", &["-selection", "clipboard"]), ("xsel", &["-ib"])]
+    };
+    for (cmd, args) in tools {
+        let spawned =
+            Command::new(cmd).args(*args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+        let Ok(mut child) = spawned else { continue };
+        let wrote = child.stdin.take().map(|mut si| si.write_all(text.as_bytes()).is_ok()).unwrap_or(false);
+        if child.wait().map(|s| s.success()).unwrap_or(false) && wrote {
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "No clipboard tool worked ({}).",
+        tools.iter().map(|(c, _)| *c).collect::<Vec<_>>().join(" / ")
+    ))
+}
+
 /// Statistics ▸ Distribution (Wireshark 5.0): occurrences of each value — or
 /// value combination, for up to four fields — over the displayed packets, with
-/// a bar per row. Enter applies the current row as a display filter; Space
-/// marks several rows to apply OR'ed together ("Prepare Filter"). `r` toggles
-/// resolved values (enum names), `f` edits the field list. Returns the filter
-/// to apply, or `None` when closed with Esc / q.
+/// a bar per row and a footer giving the distinct values, observations and
+/// normalized Shannon entropy.
+///
+/// `f` edits the field list, `d` a dialog-local display filter, `r` toggles
+/// resolved values (enum names), `c` a pie chart of the top values and `s`
+/// cycles the sort order. Enter applies the current row as a display filter;
+/// Space marks several rows to apply OR'ed together ("Prepare Filter"). `g`
+/// graphs the marked (or current) rows over time in the IO Graph, `y` copies
+/// the table to the clipboard and `w` saves it as CSV. Returns the filter to
+/// apply, or `None` when closed with Esc / q.
 fn run_distribution(
     ctx: &Gtcaca,
     app: &gtcaca::Application,
     state: &Rc<RefCell<AppState>>,
     fields: &str,
 ) -> Option<String> {
+    use crate::stats::DistSort;
     let mut fields = crate::stats::parse_field_list(fields);
     if fields.is_empty() {
         message("Distribution", "Give at least one field, e.g. ip.src,tcp.dstport");
@@ -2445,16 +2514,24 @@ fn run_distribution(
         fields.truncate(crate::stats::DIST_MAX_FIELDS);
     }
     let mut resolved = true;
-    let compute = |fields: &[String], resolved: bool| {
-        let st = state.borrow();
-        crate::stats::distribution(&st.cap, Some(&st.rows), fields, None, resolved)
-    };
+    let mut chart_on = false;
+    let mut sort = DistSort::CountDesc;
+    let mut flt_text = String::new();
+    let mut flt: Option<Filter> = None;
+    // Marked rows, by their filter, so marks survive a re-sort.
+    let mut marked: std::collections::HashSet<String> = std::collections::HashSet::new();
     const BAR: usize = 20;
+    /// Pie slices before the rest is lumped into "Other".
+    const SLICES: usize = 8;
 
-    // Outer loop: (re)build the window whenever the fields or the resolved
-    // toggle change — the summary/header Labels are fixed-text widgets.
+    // Outer loop: (re)build the window whenever an option changes — the
+    // option/header/footer Labels are fixed-text widgets.
     loop {
-        let dist = compute(&fields, resolved);
+        let mut dist = {
+            let st = state.borrow();
+            crate::stats::distribution(&st.cap, Some(&st.rows), &fields, flt.as_ref(), resolved)
+        };
+        dist.sort(sort);
         let mut widths: Vec<usize> = dist.fields.iter().map(|f| f.chars().count()).collect();
         for r in &dist.rows {
             for (w, v) in widths.iter_mut().zip(&r.values) {
@@ -2465,44 +2542,97 @@ fn run_distribution(
         for (f, w) in dist.fields.iter().zip(&widths) {
             header.push_str(&format!("{f:<w$}  "));
         }
-        let summary = format!(
-            "{} \u{2014} {} of {} displayed packets carry {}  ({})",
-            dist.fields.join(", "),
-            dist.packets,
-            dist.examined,
-            if dist.fields.len() == 1 { "it" } else { "at least one" },
-            if resolved { "resolved" } else { "raw values" },
-        );
+        let check = |on: bool| if on { "[x]" } else { "[ ]" };
 
         let win = gtcaca::Window::centered_fraction(app, Some("Distribution"), 0.85, 0.8);
         let c = win.content(PAD);
         let clip = |t: &str| t.chars().take(c.width.max(0) as usize).collect::<String>();
-        let _summary = Label::new(&win, &clip(&summary), c.x, c.y);
-        let _header = Label::new(&win, &clip(&header), c.x, c.y + 1);
-        let tl = gtcaca::Textlist::new(&win, c.x, c.y + 2);
-        tl.set_view_size((c.height - 3).max(1) as u32);
+        let _fields = Label::new(&win, &clip(&format!("Fields (f):         {}", dist.fields.join(", "))), c.x, c.y);
+        let _filter = Label::new(
+            &win,
+            &clip(&format!(
+                "Display filter (d): {}",
+                if flt_text.is_empty() { "(none \u{2014} all displayed packets)" } else { &flt_text }
+            )),
+            c.x,
+            c.y + 1,
+        );
+        let _opts = Label::new(
+            &win,
+            &clip(&format!(
+                "{} Resolve values (r)   {} Show chart (c)   Sort (s): {}",
+                check(resolved),
+                check(chart_on),
+                sort.label()
+            )),
+            c.x,
+            c.y + 2,
+        );
+        // The chart takes the upper part of the window, when it is tall enough.
+        let ch = if chart_on && c.height >= 18 { (c.height * 40 / 100).max(7) } else { 0 };
+        let pie = (ch > 0 && !dist.rows.is_empty()).then(|| {
+            // One column short: the legend's longest label runs a cell past
+            // the widget's width.
+            let pie = gtcaca::Piechart::new(&win, c.x, c.y + 3, c.width - 1, ch);
+            // The biggest values, whatever the table's sort order.
+            let mut top: Vec<&crate::stats::DistRow> = dist.rows.iter().collect();
+            top.sort_by(|a, b| b.count.cmp(&a.count));
+            let mut values: Vec<f32> = top.iter().take(SLICES).map(|r| r.count as f32).collect();
+            let mut labels: Vec<String> = top.iter().take(SLICES).map(|r| r.values.join(", ")).collect();
+            if top.len() > SLICES {
+                values.push(top[SLICES..].iter().map(|r| r.count).sum::<u64>() as f32);
+                labels.push(format!("Other ({} values)", top.len() - SLICES));
+            }
+            let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+            pie.set_data(&values, &labels);
+            pie.set_show_legend(true);
+            pie
+        });
+        let _header = Label::new(&win, &clip(&header), c.x, c.y + 3 + ch);
+        let tl = gtcaca::Textlist::new(&win, c.x, c.y + 4 + ch);
+        tl.set_view_size((c.height - ch - 7).max(1) as u32);
         tl.set_search_enabled(false);
+        // The full footer needs ~110 columns; fall back to a terse one.
+        let mut summary = dist.summary();
+        if summary.chars().count() > c.width.max(0) as usize {
+            summary = format!(
+                "{} distinct \u{b7} {} packets \u{b7} {} observations \u{b7} Entropy {:.3}",
+                dist.rows.len(),
+                dist.packets,
+                dist.observations(),
+                dist.entropy()
+            );
+        }
+        let _summary = Label::new(&win, &clip(&summary), c.x, c.y + c.height - 3);
+        let _note = Label::new(
+            &win,
+            &clip(if dist.overlaps() {
+                "A packet can contain a field more than once, so the percentages (of packets) add up to more than 100 %."
+            } else {
+                ""
+            }),
+            c.x,
+            c.y + c.height - 2,
+        );
         let _help = Label::new(
             &win,
-            &clip("Enter apply filter  space mark (OR)  r resolved/raw  f fields  Esc close"),
+            &clip("Enter apply  space mark  g I/O graph  y copy  w save  Esc close"),
             c.x,
             c.y + c.height - 1,
         );
 
-        let mut marked: Vec<bool> = vec![false; dist.rows.len()];
         let mut sel = 0usize;
-        let fill = |marked: &[bool], sel: usize| {
-            let max = dist.rows.first().map(|r| r.count).unwrap_or(1).max(1);
+        let fill = |marked: &std::collections::HashSet<String>, sel: usize| {
+            let max = dist.rows.iter().map(|r| r.count).max().unwrap_or(1).max(1);
             tl.clear();
-            for (i, r) in dist.rows.iter().enumerate() {
-                let pct = r.count as f64 * 100.0 / dist.packets.max(1) as f64;
+            for r in &dist.rows {
                 let n = ((r.count as f64 / max as f64) * BAR as f64).round() as usize;
                 let bar: String = "\u{2588}".repeat(n.max(1));
                 let mut line = format!(
                     "{} {:>7} {:>6.2}%  {:<BAR$}  ",
-                    if marked[i] { "*" } else { " " },
+                    if marked.contains(&r.filter) { "*" } else { " " },
                     r.count,
-                    pct,
+                    dist.percent(r),
                     bar
                 );
                 for (v, w) in r.values.iter().zip(&widths) {
@@ -2514,12 +2644,24 @@ fn run_distribution(
             if dist.rows.is_empty() {
                 tl.append("  (no displayed packet carries these fields)");
             }
+            // `append` widens the list to its longest item in bytes — the bar
+            // glyphs are three each — and the fill would run over the border.
+            tl.set_width(c.width);
             // `clear` resets the selection to the top; walk back to `sel`.
             for _ in 0..sel {
                 tl.selection_down();
             }
         };
         fill(&marked, sel);
+        // The marked rows — or, with none marked, the current one.
+        let picked = |marked: &std::collections::HashSet<String>, sel: usize| -> Vec<&crate::stats::DistRow> {
+            let m: Vec<&crate::stats::DistRow> = dist.rows.iter().filter(|r| marked.contains(&r.filter)).collect();
+            if m.is_empty() {
+                dist.rows.get(sel).into_iter().collect()
+            } else {
+                m
+            }
+        };
 
         enum Next {
             Done(Option<String>),
@@ -2527,6 +2669,9 @@ fn run_distribution(
         }
         let next = loop {
             ctx.redraw();
+            if let Some(p) = &pie {
+                p.draw();
+            }
             tl.draw();
             let Some(k) = gtcaca::poll_key(-1) else { continue };
             let n = dist.rows.len();
@@ -2543,25 +2688,34 @@ fn run_distribution(
                     tl.selection_down();
                 }
                 key::RETURN if n > 0 => {
-                    let picked: Vec<&str> = dist
-                        .rows
-                        .iter()
-                        .zip(&marked)
-                        .filter(|(_, &m)| m)
-                        .map(|(r, _)| r.filter.as_str())
-                        .collect();
-                    break Next::Done(Some(match picked.len() {
-                        0 => dist.rows[sel].filter.clone(),
-                        1 => picked[0].to_string(),
-                        _ => picked.iter().map(|f| format!("({f})")).collect::<Vec<_>>().join(" || "),
-                    }));
+                    let rows = picked(&marked, sel);
+                    let expr = match rows.len() {
+                        1 => rows[0].filter.clone(),
+                        _ => rows.iter().map(|r| format!("({})", r.filter)).collect::<Vec<_>>().join(" || "),
+                    };
+                    break Next::Done(Some(and_filters(&[&flt_text, &expr])));
                 }
                 _ if k == b' ' as i32 && n > 0 => {
-                    marked[sel] = !marked[sel];
+                    let f = &dist.rows[sel].filter;
+                    if !marked.remove(f) {
+                        marked.insert(f.clone());
+                    }
                     fill(&marked, sel);
                 }
                 _ if k == b'r' as i32 => {
                     resolved = !resolved;
+                    break Next::Rebuild;
+                }
+                _ if k == b'c' as i32 => {
+                    chart_on = !chart_on;
+                    if chart_on && c.height < 18 {
+                        chart_on = false;
+                        message("Distribution", "The window is too small to show the chart.");
+                    }
+                    break Next::Rebuild;
+                }
+                _ if k == b's' as i32 => {
+                    sort = sort.next();
                     break Next::Rebuild;
                 }
                 _ if k == b'f' as i32 => {
@@ -2571,9 +2725,69 @@ fn run_distribution(
                     {
                         let mut nf = crate::stats::parse_field_list(&f);
                         nf.truncate(crate::stats::DIST_MAX_FIELDS);
-                        if !nf.is_empty() {
+                        if !nf.is_empty() && nf != fields {
                             fields = nf;
+                            marked.clear();
                             break Next::Rebuild;
+                        }
+                    }
+                }
+                _ if k == b'd' as i32 => {
+                    if let Some(fx) =
+                        prompt_line_init(ctx, app, "Distribution", "Display filter (blank = none):", &flt_text)
+                    {
+                        let fx = fx.trim().to_string();
+                        if fx.is_empty() {
+                            flt = None;
+                            flt_text.clear();
+                            break Next::Rebuild;
+                        }
+                        match Filter::compile(&fx) {
+                            Ok(f) => {
+                                flt = Some(f);
+                                flt_text = fx;
+                                break Next::Rebuild;
+                            }
+                            Err(e) => message("Filter error", &e),
+                        }
+                    }
+                }
+                _ if k == b'g' as i32 && n > 0 => {
+                    // One series per row, restricted like the table is: to the
+                    // displayed packets and the dialog's own filter.
+                    let main = state.borrow().filter_text.clone();
+                    let preset: Vec<(String, String)> = picked(&marked, sel)
+                        .iter()
+                        .map(|r| (r.values.join(", "), and_filters(&[&main, &flt_text, &r.filter])))
+                        .collect();
+                    run_io_graph(ctx, app, state, &preset);
+                }
+                _ if k == b'y' as i32 && n > 0 => {
+                    let text: String =
+                        dist.records().iter().map(|rec| rec.join("\t") + "\n").collect();
+                    match copy_to_clipboard(&text) {
+                        Ok(()) => message("Distribution", &format!("Copied {n} rows to the clipboard.")),
+                        Err(e) => message("Distribution", &e),
+                    }
+                }
+                _ if k == b'w' as i32 && n > 0 => {
+                    if let Some(path) =
+                        prompt_line_init(ctx, app, "Distribution", "Save as (CSV):", "distribution.csv")
+                    {
+                        let path = path.trim().to_string();
+                        if !path.is_empty()
+                            && (!std::path::Path::new(&path).exists()
+                                || confirm("Distribution", &format!("{path} exists. Overwrite?")))
+                        {
+                            let csv: String = dist
+                                .records()
+                                .iter()
+                                .map(|rec| crate::export::csv_record(rec) + "\n")
+                                .collect();
+                            match std::fs::write(&path, csv) {
+                                Ok(()) => message("Distribution", &format!("Saved {n} rows to {path}")),
+                                Err(e) => message("Distribution", &format!("Cannot write {path}: {e}")),
+                            }
                         }
                     }
                 }
